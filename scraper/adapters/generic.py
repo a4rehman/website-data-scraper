@@ -3,12 +3,9 @@ import re
 from typing import List, Dict, Any, Optional, Union
 from urllib.parse import urlparse, urljoin, urlunparse, parse_qsl, urlencode
 from bs4 import BeautifulSoup
-import config
 from scraper.adapters.base import ProductAdapter
 from scraper.cleaners import (
     normalize_universal_product,
-    normalize_price,
-    calculate_discount_percentage,
     process_images,
     clean_html_description
 )
@@ -319,6 +316,13 @@ class GenericAdapter(ProductAdapter):
 
         price = offers.get("price") or offers.get("lowPrice", "")
         curr = offers.get("priceCurrency", "")
+        if not price:
+            # Newer WooCommerce/Yoast markup nests the amount in priceSpecification
+            specs = offers.get("priceSpecification")
+            specs = [s for s in (specs if isinstance(specs, list) else [specs]) if isinstance(s, dict)]
+            spec = next((s for s in specs if "ListPrice" not in str(s.get("priceType", ""))), {})
+            price = spec.get("price") or ""
+            curr = curr or spec.get("priceCurrency", "")
         avail_str = str(offers.get("availability", ""))
         avail = "In Stock" if "InStock" in avail_str else ("Out of Stock" if "OutOfStock" in avail_str else "")
 
@@ -645,7 +649,6 @@ class GenericAdapter(ProductAdapter):
         # Brand
         brand_el = soup.find("meta", property="product:brand") or soup.select_one(".brand, .vendor")
         brand = brand_el.get("content", "") if brand_el and brand_el.name == "meta" else (brand_el.get_text(strip=True) if brand_el else "")
-        brand_source = "product:brand" if brand_el and brand_el.name == "meta" else ("html.brand" if brand_el else "not_found")
 
         # Images
         img_els = soup.select(".product-gallery img, .product-images img, [data-main-image], .product-photo img")
@@ -670,14 +673,12 @@ class GenericAdapter(ProductAdapter):
 
         # Check availability from stock indicators
         stock_el = soup.select_one(".stock, .availability, [itemprop='availability'], .in-stock, .out-of-stock")
-        in_stock = True
+        availability = ""  # unknown unless the page says so
         if stock_el:
             stock_text = stock_el.get_text(strip=True).lower()
             stock_class = " ".join(stock_el.get("class", [])).lower()
-            if "out of stock" in stock_text or "outofstock" in stock_text or "out-of-stock" in stock_class:
-                in_stock = False
-
-        availability = "In Stock" if in_stock else "Out of Stock" if stock_el else ""
+            out = "out of stock" in stock_text or "outofstock" in stock_text or "out-of-stock" in stock_class
+            availability = "Out of Stock" if out else "In Stock"
         stock_status = availability
         avail_source = "html.stock" if stock_el else "not_found"
 

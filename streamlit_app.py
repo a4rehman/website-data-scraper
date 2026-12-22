@@ -1,21 +1,15 @@
+import html
+
 import streamlit as st
 import pandas as pd
 import json
 import time
 import threading
 import uuid
-from pathlib import Path
-from typing import Optional, Dict, Any, List
+from typing import Any, Dict
 
 import config
 from scraper.engine import UniversalScrapingEngine
-from scraper.exporter import (
-    export_to_csv,
-    export_to_json,
-    load_progress,
-    save_progress,
-    generate_quality_report
-)
 from scraper.ai_processor import summarize_scraped_data_with_ai
 from scraper.utils import logger, validate_safe_url
 from scraper.job_store import (
@@ -23,13 +17,10 @@ from scraper.job_store import (
     STATE_QUEUED,
     STATE_FETCHING,
     STATE_DISCOVERING,
-    STATE_EXTRACTING,
-    STATE_EXPORTING,
     STATE_COMPLETED,
     STATE_COMPLETED_WITH_ERRORS,
     STATE_CANCELLED,
     STATE_FAILED,
-    TERMINAL_STATES,
 )
 from scraper.browser_manager import check_browser_available
 
@@ -223,7 +214,8 @@ if analyze_btn:
 
 # Display Analysis Card if available
 if st.session_state.url_analysis:
-    an = st.session_state.url_analysis
+    # Values derive from the pasted URL and are rendered as raw HTML below
+    an = {k: html.escape(v) if isinstance(v, str) else v for k, v in st.session_state.url_analysis.items()}
     if "error" in an:
         st.error(f"URL Analysis Warning: {an['error']}")
     else:
@@ -308,6 +300,8 @@ if start_btn:
             st.session_state.ai_summary_result = None
             st.session_state.last_scrape_results = None
             st.session_state.active_job_id = job_id
+            # Otherwise a failed run would display the previous store's results
+            st.session_state.current_job_paths = None
             JobStatusStore.create_job(job_id, url=cleaned_url)
             JobStatusStore.update(job_id, state=STATE_QUEUED, status="Queued — preparing scrape...")
 

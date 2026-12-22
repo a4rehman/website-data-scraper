@@ -1,7 +1,6 @@
 import argparse
 import sys
 import uuid
-from pathlib import Path
 from typing import List, Dict, Any
 
 import config
@@ -13,7 +12,7 @@ from scraper.exporter import (
     export_to_csv,
     export_to_json,
     export_raw_to_csv,
-    load_progress,
+    find_resumable_progress,
     save_progress,
     generate_quality_report
 )
@@ -115,10 +114,9 @@ def run_legacy_catalog_scrape(args):
 
     if args.resume:
         logger.info("Resuming scrape from progress.json...")
-        progress_data = load_progress(job_paths["progress"])
+        progress_data = find_resumable_progress(config.BASE_URL)
         scraped_products = progress_data.get("scraped_products", [])
         scraped_ids = set(progress_data.get("scraped_ids", []))
-        failed_count = progress_data.get("failed_count", 0)
         logger.info(f"Loaded {len(scraped_products)} previously scraped products from state.")
 
     scraper = ProductScraper(collections_map=discovery.collections_map)
@@ -177,7 +175,10 @@ def run_legacy_catalog_scrape(args):
         "missing_sku": missing_sku,
         "has_variants": has_variants
     }
-    generate_quality_report(stats, job_paths["report"], url=config.BASE_URL)
+    generate_quality_report(
+        stats, job_paths["report"], url=config.BASE_URL,
+        csv_path=job_paths["csv"], json_path=job_paths["json"],
+    )
 
     logger.info("===========================================")
     logger.info("Scraping completed.")

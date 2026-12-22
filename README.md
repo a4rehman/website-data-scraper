@@ -9,7 +9,7 @@ A modular, production-ready Python application and interactive Streamlit web int
 - **Universal URL Extraction Engine**: Paste product URLs, collection/category links, or search pages from virtually any e-commerce site. Automatically detects the platform and selects the best extraction strategy.
 - **Modular Adapter Architecture**: Includes platform adapters for:
   - **Shopify**: High-speed JSON endpoints (`/products.json`, `/collections.json`), variant matrix parsing, and CDN image URL normalization.
-  - **WooCommerce**: WooCommerce Store API (`/wp-json/wc/store/v2/products`), REST endpoints, HTML structured markup, and variation form parsing.
+  - **WooCommerce**: WooCommerce Store API (`/wp-json/wc/store/v1/products`), REST endpoints, HTML structured markup, and variation form parsing.
   - **Temu**: Embedded script hydration parsing (`window._store`, `window.rawData`), anchor link discovery, and Playwright headless fallback.
   - **Generic Fallback Engine**: Schema.org JSON-LD structured data, Next.js hydration state (`__NEXT_DATA__`), OpenGraph meta properties, microdata heuristics, and dynamic Playwright JS rendering.
 - **39-Field Universal Product Schema**: Captures deep product metadata including variant matrices, price history, currency, stock status, ratings, reviews, specifications, and pipe-separated images.
@@ -19,7 +19,7 @@ A modular, production-ready Python application and interactive Streamlit web int
   - **Tabbed Results**: Browse data in interactive tables with thumbnail previews, raw JSON views, quality control reports, and live log feeds.
   - **Export Center**: Download generated `products.csv` and `products.json` directly from the UI.
 - **Comprehensive CLI Application (`main.py`)**: Support for `--url`, `--test`, `--max-products`, `--delay`, `--browser`, `--resume`, `--no-images`, and `--no-variants`. Falls back gracefully to legacy catalog mode if `--url` is omitted.
-- **Automated Test Suite**: 23 pytest cases covering adapter selection, Shopify/WooCommerce parsing, Temu normalization, schema validation, and exports.
+- **Automated Test Suite**: Offline pytest cases covering adapter selection, Shopify/WooCommerce parsing, Temu normalization, price integrity, redirects, resume, and exports.
 
 ---
 
@@ -120,7 +120,7 @@ streamlit run streamlit_app.py
 Run universal extractions directly from your terminal:
 
 ```bash
-# Extract products from any e-commerce URL (Test mode: 5 products)
+# Extract products from any e-commerce URL (Test mode: 10 products)
 python main.py --url "https://tehzeeblibas.com/collections/all" --test
 
 # Extract up to 20 products from a specific category

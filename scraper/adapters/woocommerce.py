@@ -1,18 +1,42 @@
+import html as html_lib
 import json
-import re
 from typing import List, Dict, Any, Optional
-from urllib.parse import urlparse, urljoin
+from urllib.parse import urlparse, urljoin, parse_qs
 from bs4 import BeautifulSoup
 import config
 from scraper.adapters.base import ProductAdapter
 from scraper.cleaners import (
     normalize_universal_product,
     normalize_price,
-    calculate_discount_percentage,
     process_images,
     clean_html_description
 )
 from scraper.utils import fetch_json, fetch_html, logger
+
+STORE_API_PAGE_SIZE = 100
+
+
+def _as_list(data: Any) -> List[Any]:
+    """fetch_json() wraps top-level JSON arrays as {"items": [...]}; unwrap them."""
+    if isinstance(data, dict):
+        data = data.get("items")
+    return data if isinstance(data, list) else []
+
+
+def _from_minor_units(value: Any, minor_unit: Any) -> Optional[float]:
+    """
+    Converts a Store API amount to a real price. The API always sends integers in the
+    currency's minor unit ("999" is 9.99 with 2 decimals, "5999" is 5999 with 0).
+    """
+    amount = normalize_price(value)
+    if amount is None:
+        return None
+    try:
+        decimals = int(minor_unit)
+    except (TypeError, ValueError):
+        decimals = 2
+    return round(amount / (10 ** decimals), decimals) if decimals > 0 else amount
+
 
 class WooCommerceAdapter(ProductAdapter):
     name: str = "WooCommerce"
@@ -61,14 +85,14 @@ class WooCommerceAdapter(ProductAdapter):
         if "/product/" in parsed.path:
             return [url]
 
-        # Try WooCommerce Store API endpoint first
-        store_api_url = f"{root}/wp-json/wc/store/v1/products"
-        data = fetch_json(store_api_url, params={"per_page": 100})
-        if data and isinstance(data, list) and len(data) > 0:
-            logger.info(f"Discovered {len(data)} products from WooCommerce Store API")
-            if max_products:
-                return data[:max_products]
-            return data
+        # Try WooCommerce Store API endpoint first, scoped to the category/search
+        # the user asked for. None means the scope could not be resolved, in which
+        # case the page itself is crawled instead of returning the whole store.
+        filters = self._store_api_filters(root, url)
+        if filters is not None:
+            products = self._fetch_store_api(root, filters, max_products, stop_event, progress_callback)
+            if products:
+                return products
 
         # Fallback to HTML crawling of product links
         html = fetch_html(url)
@@ -94,6 +118,64 @@ class WooCommerceAdapter(ProductAdapter):
         logger.warning(f"WooCommerce discovery found no product links on {url}")
         return []
 
+    def _store_api_filters(self, root: str, url: str) -> Optional[Dict[str, Any]]:
+        """Maps a storefront URL to Store API filters; None when it can't be mapped."""
+        parsed = urlparse(url)
+        query = parse_qs(parsed.query)
+        if query.get("s"):
+            return {"search": query["s"][0]}
+        segments = [s for s in parsed.path.split("/") if s]
+        if "product-tag" in segments:
+            return None
+        if "product-category" not in segments:
+            return {}
+
+        # /product-category/parent/child/page/2/ -> "child"
+        slugs = segments[segments.index("product-category") + 1:]
+        if "page" in slugs:
+            slugs = slugs[:slugs.index("page")]
+        if not slugs:
+            return {}
+        endpoint = f"{root}/wp-json/wc/store/v1/products/categories"
+        for page in range(1, config.MAX_PAGES_PER_JOB + 1):
+            batch = _as_list(fetch_json(endpoint, params={"per_page": STORE_API_PAGE_SIZE, "page": page}))
+            for category in batch:
+                if isinstance(category, dict) and category.get("slug") == slugs[-1]:
+                    return {"category": category.get("id")}
+            if len(batch) < STORE_API_PAGE_SIZE:
+                break
+        logger.warning(f"WooCommerce category '{slugs[-1]}' not found in Store API; crawling the page instead")
+        return None
+
+    def _fetch_store_api(
+        self,
+        root: str,
+        filters: Dict[str, Any],
+        max_products: Optional[int],
+        stop_event,
+        progress_callback,
+    ) -> List[Dict[str, Any]]:
+        """Walks the paginated Store API product listing."""
+        results: List[Dict[str, Any]] = []
+        for page in range(1, config.MAX_PAGES_PER_JOB + 1):
+            if stop_event is not None and stop_event.is_set():
+                break
+            batch = _as_list(fetch_json(
+                f"{root}/wp-json/wc/store/v1/products",
+                params={**filters, "per_page": STORE_API_PAGE_SIZE, "page": page},
+            ))
+            results.extend(p for p in batch if isinstance(p, dict))
+            if progress_callback and batch:
+                progress_callback({
+                    "message": f"Discovering products (WooCommerce page {page}: {len(results)} found)...",
+                    "discovered": len(results),
+                })
+            if len(batch) < STORE_API_PAGE_SIZE or (max_products and len(results) >= max_products):
+                break
+        if results:
+            logger.info(f"Discovered {len(results)} products from WooCommerce Store API")
+        return results[:max_products] if max_products else results
+
     def extract_product(
         self,
         url_or_raw: Any,
@@ -116,33 +198,27 @@ class WooCommerceAdapter(ProductAdapter):
 
     def _parse_wc_store_api(self, raw: Dict[str, Any], source_url: str) -> Dict[str, Any]:
         product_id = str(raw.get("id", ""))
-        name = raw.get("name", "")
+        name = html_lib.unescape(raw.get("name") or "")
         sku = raw.get("sku", "")
         desc = clean_html_description(raw.get("description", "") or raw.get("short_description", ""))
         permalink = raw.get("permalink", source_url)
 
         # Prices
-        prices = raw.get("prices", {})
+        prices = raw.get("prices") or {}
         price_val = prices.get("price")
         regular_val = prices.get("regular_price")
-        sale_val = prices.get("sale_price")
+        minor_unit = prices.get("currency_minor_unit", 2)
         currency = prices.get("currency_code", "")
 
-        norm_price = normalize_price(price_val)
-        if norm_price and isinstance(price_val, str) and len(str(price_val)) > 3 and "." not in str(price_val):
-            # Minor units (e.g. cents)
-            norm_price = norm_price / 100
-
-        norm_orig = normalize_price(regular_val)
-        if norm_orig and isinstance(regular_val, str) and len(str(regular_val)) > 3 and "." not in str(regular_val):
-            norm_orig = norm_orig / 100
+        norm_price = _from_minor_units(price_val, minor_unit)
+        norm_orig = _from_minor_units(regular_val, minor_unit)
 
         # Images
         raw_imgs = raw.get("images", [])
         main_img, add_imgs, all_imgs = process_images(raw_imgs, base_url=permalink)
 
         # Categories
-        categories = [c.get("name", "") for c in raw.get("categories", []) if c.get("name")]
+        categories = [html_lib.unescape(c.get("name", "")) for c in raw.get("categories", []) if c.get("name")]
         cat_str = " > ".join(categories) if categories else ""
 
         # Attributes (Sizes, Colors, Specs)
@@ -165,18 +241,24 @@ class WooCommerceAdapter(ProductAdapter):
         for v in variations:
             v_id = str(v.get("id", ""))
             v_sku = str(v.get("sku", ""))
+            v_stock = v.get("is_in_stock")
             v_data = {
                 "variant_id": v_id,
                 "variant_sku": v_sku,
-                "variant_name": str(v.get("attributes", "")),
-                "variant_price": normalize_price(v.get("price")),
-                "variant_availability": "In Stock" if v.get("is_in_stock", True) else "Out of Stock",
+                "variant_name": " / ".join(
+                    str(a.get("value") or "") for a in (v.get("attributes") or [])
+                    if isinstance(a, dict) and a.get("value")
+                ),
+                # The Store API lists variation ids and attributes only; leave price
+                # and stock empty when absent rather than guessing.
+                "variant_price": _from_minor_units(v.get("price"), minor_unit),
+                "variant_availability": "" if v_stock is None else ("In Stock" if v_stock else "Out of Stock"),
             }
             var_dicts.append(v_data)
 
         # Availability from actual data
-        is_in_stock = raw.get("is_in_stock", True)
-        availability = "In Stock" if is_in_stock else "Out of Stock"
+        is_in_stock = raw.get("is_in_stock")
+        availability = "" if is_in_stock is None else ("In Stock" if is_in_stock else "Out of Stock")
         stock_status = availability
 
         item = {
@@ -189,7 +271,7 @@ class WooCommerceAdapter(ProductAdapter):
             "brand": raw.get("brand", ""),
             "category": cat_str,
             "product_url": permalink,
-            "price": norm_price or "",
+            "price": norm_price if norm_price is not None else "",
             "original_price": norm_orig if (norm_orig and norm_price and norm_orig > norm_price) else "",
             "compare_at_price": norm_orig if (norm_orig and norm_price and norm_orig > norm_price) else "",
             "currency": currency,
@@ -230,8 +312,16 @@ class WooCommerceAdapter(ProductAdapter):
         title_el = soup.select_one("h1.product_title, h1.entry-title")
         title = title_el.get_text(strip=True) if title_el else ""
 
-        price_el = soup.select_one(".price .woocommerce-Price-amount, .price")
+        # On sale items render <del>regular</del> <ins>sale</ins>: the first amount is
+        # the old price, so the <ins> amount must win.
+        price_box = soup.select_one(".summary .price, .price")
+        sale_el = price_box.select_one("ins") if price_box else None
+        regular_el = price_box.select_one("del") if sale_el else None
+        price_el = sale_el or (
+            (price_box.select_one(".woocommerce-Price-amount") or price_box) if price_box else None
+        )
         price_str = price_el.get_text(strip=True) if price_el else ""
+        regular_str = regular_el.get_text(strip=True) if regular_el else ""
 
         sku_el = soup.select_one(".sku_wrapper .sku")
         sku = sku_el.get_text(strip=True) if sku_el else ""
@@ -267,13 +357,11 @@ class WooCommerceAdapter(ProductAdapter):
 
         # Determine availability from stock indicator
         stock_el = soup.select_one(".stock.in-stock, .stock.out-of-stock, .availability")
-        in_stock = True
+        availability = ""
         if stock_el:
             stock_text = stock_el.get_text(strip=True).lower()
-            if "out of stock" in stock_text or "outofstock" in stock_text:
-                in_stock = False
-
-        availability = "In Stock" if in_stock else "Out of Stock"
+            out = "out of stock" in stock_text or "out-of-stock" in stock_el.get("class", [])
+            availability = "Out of Stock" if out else "In Stock"
         stock_status = availability
 
         item = {
@@ -286,6 +374,7 @@ class WooCommerceAdapter(ProductAdapter):
             "category": cat_str,
             "product_url": url,
             "price": price_str,
+            "original_price": regular_str,
             "availability": availability,
             "stock_status": stock_status,
             "variants": var_dicts,

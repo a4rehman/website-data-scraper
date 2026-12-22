@@ -1,10 +1,10 @@
-from typing import Dict, Any, List, Optional
+import re
+from typing import Dict, Any, Optional
 import config
 from scraper.cleaners import (
     clean_html_description,
     normalize_price,
     calculate_discount_percentage,
-    normalize_url,
     process_images,
     extract_material_and_pieces
 )
@@ -15,9 +15,9 @@ def parse_product_data(raw_product: Dict[str, Any], collections_map: Optional[Di
     """
     product_id = str(raw_product.get("id", ""))
     handle = raw_product.get("handle", "")
-    title = raw_product.get("title", "").strip()
-    vendor = raw_product.get("vendor", "").strip() or "Tehzeeb Libas"
-    product_type = raw_product.get("product_type", "").strip()
+    title = (raw_product.get("title") or "").strip()
+    vendor = (raw_product.get("vendor") or "").strip() or "Tehzeeb Libas"
+    product_type = (raw_product.get("product_type") or "").strip()
     body_html = raw_product.get("body_html", "")
     description = clean_html_description(body_html)
 
@@ -59,19 +59,18 @@ def parse_product_data(raw_product: Dict[str, Any], collections_map: Optional[Di
             color_opt_name = f"option{opt.get('position', 2)}"
 
     for v in variants_raw:
-        v_sku = v.get("sku", "").strip()
+        v_sku = str(v.get("sku") or "").strip()
         if v_sku:
             skus.append(v_sku)
         
-        v_title = v.get("title", "").strip()
+        v_title = str(v.get("title") or "").strip()
         v_price = normalize_price(v.get("price"))
         v_compare = normalize_price(v.get("compare_at_price"))
         v_available = bool(v.get("available", False))
 
-        if v_price is not None:
-            prices.append(v_price)
-        if v_compare is not None:
-            compare_at_prices.append(v_compare)
+        # Index-aligned with variants so price and compare-at come from the same one
+        prices.append(v_price)
+        compare_at_prices.append(v_compare)
 
         if v_available:
             any_available = True
@@ -123,7 +122,11 @@ def parse_product_data(raw_product: Dict[str, Any], collections_map: Optional[Di
     subcategory = pieces_info or "Stitched"
     collection = ""
     if collections_map:
-        matched_cols = [col_title for handle, col_title in collections_map.items() if handle in tags_list or handle in handle]
+        tag_keys = {re.sub(r"[^a-z0-9]+", "-", t.lower()).strip("-") for t in tags_list}
+        matched_cols = [
+            col_title for col_handle, col_title in collections_map.items()
+            if col_handle.lower() in tag_keys or col_handle.lower() in handle.lower()
+        ]
         if matched_cols:
             collection = "|".join(matched_cols)
 
