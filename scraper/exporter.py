@@ -1,11 +1,37 @@
 import csv
 import json
+import re
 from pathlib import Path
 from typing import List, Dict, Any, Optional
 import config
 from scraper.utils import logger
 
 CSV_COLUMNS = config.UNIVERSAL_CSV_COLUMNS
+
+# Scraped text is untrusted: a cell such as =HYPERLINK(...) would run as a formula
+# when the CSV is opened in Excel. Plain negatives and "- bullet" text are left alone.
+_FORMULA_START = re.compile(r"^(?:[=@\t\r]|[+-](?![\s\d.,]))")
+
+
+def _csv_safe(value: Any) -> Any:
+    if isinstance(value, str) and _FORMULA_START.match(value):
+        return "'" + value
+    return value
+
+
+def find_resumable_progress(url: str) -> Dict[str, Any]:
+    """
+    Returns the most recent saved progress for this URL from any previous job.
+    Each job has its own folder, so resuming has to look across them.
+    """
+    candidates = sorted(
+        config.JOBS_DIR.glob("*/progress.json"), key=lambda p: p.stat().st_mtime, reverse=True
+    )
+    for path in candidates:
+        progress = load_progress(path)
+        if progress.get("url") == url and progress.get("scraped_products"):
+            return progress
+    return {}
 
 def export_to_csv(products: List[Dict[str, Any]], filepath: Path) -> bool:
     """
@@ -44,7 +70,7 @@ def export_to_csv(products: List[Dict[str, Any]], filepath: Path) -> bool:
                     elif val is None:
                         row[col] = ""
                     else:
-                        row[col] = val
+                        row[col] = _csv_safe(val)
                 writer.writerow(row)
         logger.info(f"Successfully saved {len(products)} products to CSV: {filepath}")
         return True
@@ -144,7 +170,13 @@ def save_progress(
     except Exception as e:
         logger.warning(f"Could not save progress.json: {e}")
 
-def generate_quality_report(stats: Dict[str, Any], filepath: Path, url: str = ""):
+def generate_quality_report(
+    stats: Dict[str, Any],
+    filepath: Path,
+    url: str = "",
+    csv_path: Optional[Path] = None,
+    json_path: Optional[Path] = None,
+):
     """
     Generates data quality report text file with comprehensive statistics.
     """
@@ -170,8 +202,8 @@ Products With Variants:       {stats.get('has_variants', 0)}
 
 OUTPUT ARTIFACTS GENERATED:
 --------------------------------------------------
-Main CSV Dataset:             {config.UNIVERSAL_CSV_PATH}
-Main JSON Dataset:            {config.UNIVERSAL_JSON_PATH}
+Main CSV Dataset:             {csv_path or config.UNIVERSAL_CSV_PATH}
+Main JSON Dataset:            {json_path or config.UNIVERSAL_JSON_PATH}
 Scrape Report:                {filepath}
 Scraper Log:                  {config.LOG_FILE_PATH}
 ==================================================

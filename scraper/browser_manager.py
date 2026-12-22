@@ -13,6 +13,7 @@ import sys
 import threading
 import logging
 import config
+from scraper.utils import validate_safe_url
 from typing import Optional, Dict, Any, Callable
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -147,33 +148,17 @@ class BrowserConfig:
 
 class PlaywrightManager:
     """
-    Thread-safe Playwright browser manager.
-    Ensures proper cleanup of browser, context, and page resources.
+    Playwright browser manager, one per thread (see get_manager()).
+    Playwright's sync API is bound to the thread that started it, so sharing one
+    browser between jobs made every browser scrape after the first one fail.
     """
     
-    _instance = None
-    _lock = threading.Lock()
-    _browser = None
-    _playwright = None
-    
-    def __new__(cls):
-        if cls._instance is None:
-            with cls._lock:
-                if cls._instance is None:
-                    cls._instance = super().__new__(cls)
-                    cls._instance._initialized = False
-        return cls._instance
-    
     def __init__(self):
-        if self._initialized:
-            return
-        self._initialized = True
         self._browser = None
         self._playwright = None
         self._contexts = set()
         self._pages = set()
-        self._cleanup_registered = False
-    
+
     def _ensure_browser(self) -> bool:
         """Initialize Playwright and browser if not already done."""
         if self._browser is not None:
@@ -303,7 +288,6 @@ class PlaywrightManager:
                 pass
             self._playwright = None
         
-        logger.info("Playwright resources cleaned up")
     
     def shutdown(self):
         """Explicit shutdown."""
@@ -312,6 +296,32 @@ class PlaywrightManager:
     def __del__(self):
         """Destructor ensures cleanup."""
         self._cleanup()
+
+
+_thread_state = threading.local()
+
+
+def get_manager() -> PlaywrightManager:
+    """Returns the calling thread's browser manager, creating it on first use."""
+    if getattr(_thread_state, "manager", None) is None:
+        _thread_state.manager = PlaywrightManager()
+    return _thread_state.manager
+
+
+def shutdown_thread_browser() -> None:
+    """Closes the calling thread's browser, if one was started. Call when a job ends."""
+    manager = getattr(_thread_state, "manager", None)
+    if manager is not None:
+        manager.shutdown()
+        _thread_state.manager = None
+
+
+def _is_safe_to_render(url: str) -> bool:
+    """The browser must obey the same SSRF rules as the HTTP client."""
+    is_safe, reason = validate_safe_url(url)
+    if not is_safe:
+        logger.warning(f"Blocked browser navigation for security/validation: {reason}")
+    return is_safe
 
 
 @contextmanager
@@ -325,7 +335,7 @@ def browser_session(config: Optional[BrowserConfig] = None):
             page.goto(url)
             content = page.content()
     """
-    manager = PlaywrightManager()
+    manager = get_manager()
     context = None
     page = None
     
@@ -372,6 +382,8 @@ def render_page(
     Returns:
         Rendered HTML content or None on failure
     """
+    if not _is_safe_to_render(url):
+        return None
     with browser_session(config) as page:
         if page is None:
             return None
@@ -419,6 +431,8 @@ def extract_with_playwright(
     Returns:
         Result of extract_fn or None on failure
     """
+    if not _is_safe_to_render(url):
+        return None
     with browser_session(config) as page:
         if page is None:
             return None

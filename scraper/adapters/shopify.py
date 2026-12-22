@@ -261,9 +261,9 @@ class ShopifyAdapter(ProductAdapter):
     ) -> Dict[str, Any]:
         product_id = str(raw.get("id", ""))
         handle = raw.get("handle", "")
-        title = raw.get("title", "").strip()
-        vendor = raw.get("vendor", "").strip()
-        product_type = raw.get("product_type", "").strip()
+        title = (raw.get("title") or "").strip()
+        vendor = (raw.get("vendor") or "").strip()
+        product_type = (raw.get("product_type") or "").strip()
         body_html = raw.get("body_html", "") or ""
         clean_desc = clean_html_description(body_html)
 
@@ -306,18 +306,21 @@ class ShopifyAdapter(ProductAdapter):
         colors_set = set()
         variant_dicts = []
         variant_summaries = []
+        # Kept index-aligned with raw_variants (None/"" when missing) so the selected
+        # variant's SKU, price and compare-at price always belong together.
         skus = []
         prices = []
         compare_prices = []
         any_in_stock = False
+        # /products/{handle}.json omits `available`; stock is then unknown, not "In Stock".
+        stock_known = any(v.get("available") is not None for v in raw_variants)
         currency_code = ""
         currency_source = "not_found"
 
         for v in raw_variants:
             v_id = str(v.get("id", ""))
-            v_sku = str(v.get("sku", "")).strip()
-            if v_sku:
-                skus.append(v_sku)
+            v_sku = str(v.get("sku") or "").strip()
+            skus.append(v_sku)
 
             # Currency is provided explicitly by the Shopify API per variant
             v_currency = str(v.get("price_currency") or "").strip()
@@ -327,12 +330,11 @@ class ShopifyAdapter(ProductAdapter):
             v_title = str(v.get("title", "")).strip()
             v_price = normalize_price(v.get("price"))
             v_compare = normalize_price(v.get("compare_at_price"))
-            v_avail = bool(v.get("available", True))
+            v_avail = bool(v.get("available"))
+            v_stock = ("In Stock" if v_avail else "Out of Stock") if v.get("available") is not None else ""
 
-            if v_price is not None:
-                prices.append(v_price)
-            if v_compare is not None:
-                compare_prices.append(v_compare)
+            prices.append(v_price)
+            compare_prices.append(v_compare)
             if v_avail:
                 any_in_stock = True
 
@@ -367,18 +369,18 @@ class ShopifyAdapter(ProductAdapter):
                 "variant_original_price": v_compare or "",
                 "variant_color": v_color,
                 "variant_size": v_size,
-                "variant_availability": "In Stock" if v_avail else "Out of Stock",
+                "variant_availability": v_stock,
                 "variant_image": v_img,
             }
             variant_dicts.append(v_data)
             variant_summaries.append(
-                f"Size: {v_size or v_title} | Color: {v_color} | Price: {v_price} | SKU: {v_sku} | Stock: {'In Stock' if v_avail else 'Out of Stock'}"
+                f"Size: {v_size or v_title} | Color: {v_color} | Price: {v_price} | SKU: {v_sku} | Stock: {v_stock or 'Unknown'}"
             )
 
         # Select active price & SKU, preferring the first in-stock variant
         in_stock_idx = 0
         for i, v in enumerate(raw_variants):
-            if v.get("available", True):
+            if v.get("available"):
                 in_stock_idx = i
                 break
 
@@ -399,11 +401,11 @@ class ShopifyAdapter(ProductAdapter):
                 currency_code = probed
                 currency_source = "storefront.Shopify.currency.active"
 
-        primary_sku = skus[in_stock_idx] if in_stock_idx < len(skus) else (skus[0] if skus else "")
-        active_price = prices[in_stock_idx] if in_stock_idx < len(prices) else (prices[0] if prices else "")
+        primary_sku = skus[in_stock_idx] if skus else ""
+        active_price = prices[in_stock_idx] if prices and prices[in_stock_idx] is not None else ""
 
         # Check compare_at_price: genuine original/strike-through price if higher than active_price
-        raw_compare = compare_prices[in_stock_idx] if in_stock_idx < len(compare_prices) else (compare_prices[0] if compare_prices else None)
+        raw_compare = compare_prices[in_stock_idx] if compare_prices else None
         
         if raw_compare and active_price and raw_compare > active_price:
             original_price = raw_compare
@@ -429,7 +431,7 @@ class ShopifyAdapter(ProductAdapter):
         material, pieces = extract_material_and_pieces(clean_desc + " " + title, tags_list)
 
         # Availability from actual variant data
-        availability = "In Stock" if any_in_stock else "Out of Stock"
+        availability = ("In Stock" if any_in_stock else "Out of Stock") if stock_known else ""
         stock_status = availability
 
         product_dict = {
@@ -469,10 +471,10 @@ class ShopifyAdapter(ProductAdapter):
             "price_source": price_src,
             "title_source": "shopify_json.title",
             "image_source": "shopify_json.images[0].src",
-            "sku_source": f"shopify_json.variants[{in_stock_idx}].sku" if skus else "not_found",
+            "sku_source": f"shopify_json.variants[{in_stock_idx}].sku" if primary_sku else "not_found",
             "currency_source": currency_source,
             "description_source": "shopify_json.body_html",
-            "availability_source": "shopify_json.variants[].available",
+            "availability_source": "shopify_json.variants[].available" if stock_known else "not_found",
             "category_source": "shopify_json.product_type",
             "variants_source": "shopify_json.variants",
         }

@@ -3,7 +3,6 @@ import os
 import re
 from typing import Dict, Any, Optional
 import requests
-import config
 from scraper.utils import logger
 
 # Context window limit to prevent token overflow
@@ -87,7 +86,7 @@ def summarize_scraped_data_with_ai(
             "title": "Catalog Summary (Local Rule-Based)",
             "business_type": "E-Commerce Store",
             "summary": f"Extracted product data consisting of {len(products_summary_text.splitlines())} lines.",
-            "key_highlights": ["Multiple products processed", "Full pricing & images extracted"],
+            "key_highlights": ["Add an API key for AI-generated insights"],
             "product_categories": [],
             "estimated_catalog_size": f"~{len(products_summary_text.splitlines())} items"
         }
@@ -107,7 +106,19 @@ def summarize_scraped_data_with_ai(
         f"Catalog Content Sample:\n{truncated_text}"
     )
 
-    endpoint = "https://openrouter.ai/api/v1/chat/completions" if "openrouter" in model or "OPENROUTER" in os.environ else "https://api.openai.com/v1/chat/completions"
+    # Route by key type: OpenRouter keys start with "sk-or-". Sending one to OpenAI
+    # both fails and discloses the key to the wrong company.
+    if key.startswith("sk-or-"):
+        endpoint = "https://openrouter.ai/api/v1/chat/completions"
+    elif "/" in model and not model.startswith("openai/"):
+        return {
+            "success": False,
+            "error": f"Model '{model}' needs an OpenRouter API key (starts with sk-or-).",
+            "data": validate_summary_schema({})
+        }
+    else:
+        endpoint = "https://api.openai.com/v1/chat/completions"
+        model = model.removeprefix("openai/")
     headers = {
         "Authorization": f"Bearer {key}",
         "Content-Type": "application/json",

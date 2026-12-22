@@ -12,22 +12,19 @@ FABRIC_KEYWORDS = [
     "Polyester", "Spandex", "Denim", "Wool", "Satin", "Rayon", "Fleece"
 ]
 
-CURRENCY_SYMBOLS = {
-    "$": "USD",
-    "€": "EUR",
-    "£": "GBP",
-    "₹": "INR",
-    "¥": "JPY",
-    "Rs.": "PKR",
-    "Rs": "PKR",
-    "PKR": "PKR",
-    "USD": "USD",
-    "EUR": "EUR",
-    "GBP": "GBP",
-    "INR": "INR",
-    "CAD": "CAD",
-    "AUD": "AUD",
-}
+# Ordered most specific first. Letters are matched as whole tokens so ordinary words
+# ("dollars", "offers") are never mistaken for "Rs", and "CA$" is not read as USD.
+_CURRENCY_PATTERNS = [
+    (re.compile(r"(?<![A-Z])(PKR|USD|EUR|GBP|INR|CAD|AUD|JPY)(?![A-Z])"), None),
+    (re.compile(r"(?<![A-Z])CA?\$"), "CAD"),
+    (re.compile(r"(?<![A-Z])AU?\$"), "AUD"),
+    (re.compile(r"\$"), "USD"),
+    (re.compile(r"€"), "EUR"),
+    (re.compile(r"£"), "GBP"),
+    (re.compile(r"₹"), "INR"),
+    (re.compile(r"¥"), "JPY"),
+    (re.compile(r"₨|(?<![A-Z])RS\.?(?![A-Z])"), "PKR"),
+]
 
 def clean_html_description(html_content: str) -> str:
     """
@@ -67,10 +64,30 @@ def detect_currency(text: Any) -> str:
     if not text:
         return ""
     s = str(text).upper()
-    for sym, code in CURRENCY_SYMBOLS.items():
-        if sym.upper() in s:
-            return code
+    for pattern, code in _CURRENCY_PATTERNS:
+        match = pattern.search(s)
+        if match:
+            return code or match.group(1)
     return ""
+
+def _to_plain_number(token: str) -> str:
+    """
+    Resolves thousands/decimal separators in a numeric token.
+    '1,299.00' -> '1299.00', '1.299,00' -> '1299.00', '12,99' -> '12.99', '1,23,456' -> '123456'
+    """
+    token = token.strip(".,")
+    if "," in token and "." in token:
+        decimal = "," if token.rfind(",") > token.rfind(".") else "."
+        thousands = "." if decimal == "," else ","
+        return token.replace(thousands, "").replace(decimal, ".")
+    if "," in token:
+        head, _, tail = token.rpartition(",")
+        if "," not in head and len(tail) in (1, 2):
+            return f"{head}.{tail}"
+        return token.replace(",", "")
+    if token.count(".") > 1:
+        return token.replace(".", "")
+    return token
 
 def normalize_price(price_val: Any) -> Optional[float]:
     """
@@ -90,14 +107,15 @@ def normalize_price(price_val: Any) -> Optional[float]:
     if " - " in s:
         s = s.split(" - ")[0].strip()
     
-    # Match numbers with optional commas and decimal places
-    match = re.search(r'(\d[\d,]*(\.\d+)?)', s)
+    # Non-breaking / thin spaces are used as thousands separators ("1 299,00 €")
+    s = re.sub(r'(?<=\d)[\u00a0\u202f\u2009](?=\d{3}(?!\d))', '', s)
+
+    match = re.search(r'\d[\d.,]*', s)
     if not match:
         return None
-    
-    num_str = match.group(1).replace(',', '')
+
     try:
-        val = float(num_str)
+        val = float(_to_plain_number(match.group(0)))
         return int(val) if val.is_integer() else val
     except ValueError:
         return None

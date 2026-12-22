@@ -7,7 +7,7 @@ import time
 import os
 from dataclasses import dataclass, field
 from typing import Optional, Dict, Any, Tuple
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 import requests
 import config
 
@@ -264,6 +264,10 @@ def _read_response_bytes(response: "requests.Response", max_size: int) -> Tuple[
     return b"".join(chunks), ""
 
 
+MAX_REDIRECTS = 10
+REDIRECT_STATUSES = {301, 302, 303, 307, 308}
+
+
 def _fetch_once(
     url: str,
     *,
@@ -277,41 +281,56 @@ def _fetch_once(
     Never calls response.text / response.json after iter_content.
     Returns (FetchResult, "") on success or (None, error_reason) on failure.
     """
+    current_url = url
     try:
-        with requests.get(
-            url,
-            params=params,
-            headers=headers,
-            timeout=config.TIMEOUT,
-            verify=verify,
-            stream=True,
-            allow_redirects=True,
-        ) as response:
-            status = response.status_code
-            final_url = str(getattr(response, "url", "") or url)
-            resp_headers = dict(response.headers)
+        # Redirects are followed by hand so every hop passes the SSRF check; otherwise
+        # a public page could redirect the scraper to an internal address.
+        for _ in range(MAX_REDIRECTS + 1):
+            with requests.get(
+                current_url,
+                params=params if current_url == url else None,
+                headers=headers,
+                timeout=config.TIMEOUT,
+                verify=verify,
+                stream=True,
+                allow_redirects=False,
+            ) as response:
+                status = response.status_code
+                location = response.headers.get("Location")
+                if status in REDIRECT_STATUSES and location:
+                    base = str(getattr(response, "url", "") or current_url)
+                    next_url = urljoin(base, location)
+                    is_safe, reason = validate_redirect_url(current_url, next_url)
+                    if not is_safe:
+                        return None, f"unsafe_redirect:{reason}"
+                    current_url = next_url
+                    continue
 
-            if status == 429:
-                return None, "http_429"
-            if status >= 500:
-                return None, f"http_{status}"
-            if status >= 400:
-                # Client errors (403, 404, etc.) are not retryable success paths.
-                return None, f"client_error_{status}"
+                final_url = str(getattr(response, "url", "") or current_url)
+                resp_headers = dict(response.headers)
 
-            content, size_err = _read_response_bytes(response, max_size)
-            if content is None:
-                log_fetch_event("read_body", url, status=status, detail=size_err)
-                return None, size_err
+                if status == 429:
+                    return None, "http_429"
+                if status >= 500:
+                    return None, f"http_{status}"
+                if status >= 400:
+                    # Client errors (403, 404, etc.) are not retryable success paths.
+                    return None, f"client_error_{status}"
 
-            encoding = _charset_from_headers(resp_headers) or "utf-8"
-            return FetchResult(
-                status_code=status,
-                content=content,
-                headers=resp_headers,
-                final_url=final_url,
-                encoding=encoding,
-            ), ""
+                content, size_err = _read_response_bytes(response, max_size)
+                if content is None:
+                    log_fetch_event("read_body", url, status=status, detail=size_err)
+                    return None, size_err
+
+                encoding = _charset_from_headers(resp_headers) or "utf-8"
+                return FetchResult(
+                    status_code=status,
+                    content=content,
+                    headers=resp_headers,
+                    final_url=final_url,
+                    encoding=encoding,
+                ), ""
+        return None, "unsafe_redirect:too many redirects"
     except requests.exceptions.Timeout as e:
         return None, f"timeout:{e}"
     except requests.exceptions.SSLError as e:
@@ -359,7 +378,7 @@ def _fetch_with_retries(
         last_reason = reason
         log_fetch_event(kind, url, error=None, detail=f"attempt={attempt}/{config.MAX_RETRIES} reason={reason}")
 
-        if reason.startswith("client_error_") or reason.startswith(("content_length", "streamed body")):
+        if reason.startswith("client_error_") or reason.startswith(("content_length", "streamed body", "unsafe_redirect")):
             # Hard failures: do not retry (oversized bodies and 4xx won't change).
             break
 

@@ -1,4 +1,5 @@
 import time
+import logging
 import threading
 import uuid
 import csv
@@ -13,14 +14,14 @@ from scraper.cleaners import deduplicate_products
 from scraper.exporter import (
     export_to_csv,
     export_to_json,
-    load_progress,
+    find_resumable_progress,
     save_progress,
     generate_quality_report
 )
+from scraper.browser_manager import shutdown_thread_browser
 from scraper.utils import fetch_html, logger, validate_safe_url, log_fetch_event
 from scraper.job_store import (
     JobStatusStore,
-    STATE_QUEUED,
     STATE_FETCHING,
     STATE_DISCOVERING,
     STATE_EXTRACTING,
@@ -40,6 +41,26 @@ def _write_live_status(status_path: Path, data: Dict[str, Any]) -> None:
             json_module.dump(data, f, ensure_ascii=False)
     except Exception as e:
         logger.debug(f"Could not write live status: {e}")
+
+
+def _write_failed_csv(path: Path, failed_products: List[Dict[str, Any]]) -> None:
+    try:
+        with open(path, "w", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=["product_url", "reason", "status_code", "timestamp", "stage"])
+            writer.writeheader()
+            writer.writerows(failed_products)
+    except Exception as e:
+        logger.warning(f"Could not save failed products: {e}")
+
+
+def _attach_job_log(path: Path) -> logging.Handler:
+    """Copies this thread's log lines into the job's own scraper.log."""
+    thread_id = threading.get_ident()
+    handler = logging.FileHandler(path, encoding="utf-8")
+    handler.setFormatter(logging.Formatter("[%(asctime)s] [%(levelname)s] %(message)s"))
+    handler.addFilter(lambda record: record.thread == thread_id)
+    logger.addHandler(handler)
+    return handler
 
 
 def _item_url(item: Any) -> str:
@@ -105,7 +126,27 @@ class UniversalScrapingEngine:
         analysis["adapter_name"] = adapter.name
         return analysis
 
-    def scrape_url(
+    def scrape_url(self, url: str, *args: Any, **kwargs: Any) -> Dict[str, Any]:
+        """
+        Runs a full extraction (see _scrape_url for the options), keeping a per-job log
+        file and always closing the browser this job may have opened.
+        """
+        job_id = kwargs.get("job_id") or uuid.uuid4().hex[:12]
+        kwargs["job_id"] = job_id
+        handler = None
+        try:
+            handler = _attach_job_log(config.get_job_paths(job_id)["logs"])
+        except OSError as e:
+            logger.warning(f"Could not open job log: {e}")
+        try:
+            return self._scrape_url(url, *args, **kwargs)
+        finally:
+            shutdown_thread_browser()
+            if handler is not None:
+                logger.removeHandler(handler)
+                handler.close()
+
+    def _scrape_url(
         self,
         url: str,
         max_products: Optional[int] = None,
@@ -190,6 +231,8 @@ class UniversalScrapingEngine:
             return failure(f"Access Blocked: {reason}", analysis={"error": reason, "domain": "Blocked"})
 
         job_paths = config.get_job_paths(job_id)
+        # Published up front so the UI never shows a previous job's files for this one.
+        JobStatusStore.update(job_id, job_paths=job_paths)
         target_csv = csv_path or job_paths["csv"]
         target_json = json_path or job_paths["json"]
         target_report = report_path or job_paths["report"]
@@ -221,7 +264,7 @@ class UniversalScrapingEngine:
                 if isinstance(payload, dict):
                     emit(
                         STATE_DISCOVERING,
-                        str(payload.get("message") or "Discovering products..."),
+                        str(payload.get("message") or payload.get("status") or "Discovering products..."),
                         discovered=int(payload.get("discovered") or 0),
                     )
 
@@ -283,13 +326,14 @@ class UniversalScrapingEngine:
         failed_products: List[Dict[str, Any]] = []
 
         if resume:
-            prog = load_progress(job_paths["progress"])
-            if prog.get("url") == url:
+            prog = find_resumable_progress(url)
+            if prog:
                 scraped_products = prog.get("scraped_products", [])
                 scraped_keys = set(prog.get("scraped_ids", []))
-                failed_count = prog.get("failed_count", 0)
-                failed_products = prog.get("failed_products", [])
+                # Earlier failures are retried in this run, so they are not carried over.
                 logger.info(f"Resuming: Loaded {len(scraped_products)} previously saved items.")
+            else:
+                logger.info("Resume requested, but no saved progress exists for this URL. Starting fresh.")
 
         # 4. Detail Extraction Loop (guarded so a crash still yields a terminal state)
         try:
@@ -366,15 +410,9 @@ class UniversalScrapingEngine:
                     })
 
                 # Save progress incrementally
-                if idx % 5 == 0 or idx == total_to_process:
+                if idx % 5 == 0:
                     save_progress(list(scraped_keys), scraped_products, failed_count, source_url=url, filepath=job_paths["progress"])
-                    try:
-                        with open(job_paths["failed"], "w", encoding="utf-8") as f:
-                            writer = csv.DictWriter(f, fieldnames=["product_url", "reason", "status_code", "timestamp", "stage"])
-                            writer.writeheader()
-                            writer.writerows(failed_products)
-                    except Exception as e:
-                        logger.warning(f"Could not save failed products: {e}")
+                    _write_failed_csv(job_paths["failed"], failed_products)
 
                 # Polite rate limiting
                 time.sleep(delay)
@@ -418,6 +456,9 @@ class UniversalScrapingEngine:
             }
 
         was_cancelled = cancelled()
+        # Saved on every exit, so a cancelled run can be resumed from its last item.
+        save_progress(list(scraped_keys), scraped_products, failed_count, source_url=url, filepath=job_paths["progress"])
+        _write_failed_csv(job_paths["failed"], failed_products)
 
         # 5-7. Deduplication, audit, and exports — guarded so any unexpected
         # error still yields a terminal state with partial results preserved.
@@ -456,17 +497,7 @@ class UniversalScrapingEngine:
                  extracted=len(clean_products), failed=failed_count, duplicates=duplicates_removed)
             export_to_csv(clean_products, target_csv)
             export_to_json(clean_products, target_json)
-            generate_quality_report(stats, target_report, url=url)
-
-            if failed_products:
-                try:
-                    with open(job_paths["failed"], "w", encoding="utf-8") as f:
-                        writer = csv.DictWriter(f, fieldnames=["product_url", "reason", "status_code", "timestamp", "stage"])
-                        writer.writeheader()
-                        writer.writerows(failed_products)
-                    logger.info(f"Exported {len(failed_products)} failed products to {job_paths['failed']}")
-                except Exception as e:
-                    logger.warning(f"Could not export failed products: {e}")
+            generate_quality_report(stats, target_report, url=url, csv_path=target_csv, json_path=target_json)
         except Exception as e:
             logger.exception(f"Unexpected engine error during export [{job_id}]")
             try:
@@ -538,6 +569,7 @@ class UniversalScrapingEngine:
             duplicates=duplicates_removed,
             discovered=total_discovered,
             current_product="Done" if not was_cancelled else "",
+            stats=stats,
         )
 
         logger.info(f"=== Extraction {terminal_state}: {len(clean_products)} saved to {target_csv} ===")

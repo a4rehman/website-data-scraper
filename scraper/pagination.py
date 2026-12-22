@@ -3,7 +3,7 @@ Universal Pagination Engine
 
 Supports multiple pagination patterns:
 - Query parameter (?page=2, ?p=2)
-- Path-based (/page/2/, /2/)
+- Path-based (/page/2/)
 - rel="next" links
 - Numbered pagination links
 - Load more buttons (via Playwright)
@@ -14,7 +14,7 @@ Supports multiple pagination patterns:
 
 import re
 import time
-from typing import List, Dict, Any, Optional, Callable, Iterator
+from typing import List, Dict, Any, Optional, Callable
 from urllib.parse import urlparse, urlunparse, parse_qs, urlencode, urljoin
 from bs4 import BeautifulSoup
 import config
@@ -150,7 +150,7 @@ class PaginationEngine:
         if next_url:
             return next_url
         
-        # Strategy 2: Path-based pagination (/page/2/, /2/)
+        # Strategy 2: Path-based pagination (/page/2/)
         next_url = self._try_path_pagination(current_url)
         if next_url:
             return next_url
@@ -206,18 +206,9 @@ class PaginationEngine:
             new_parsed = parsed._replace(path=new_path)
             return urlunparse(new_parsed)
         
-        # Pattern: /2/ at end (simple numeric pagination)
-        if re.search(r'/\d+/?$', path):
-            parts = path.rstrip("/").split("/")
-            try:
-                last_part = int(parts[-1])
-                parts[-1] = str(last_part + 1)
-                new_path = "/".join(parts) + "/"
-                new_parsed = parsed._replace(path=new_path)
-                return urlunparse(new_parsed)
-            except ValueError:
-                pass
-        
+        # A bare trailing number (/category/123) is usually an id, not a page.
+        # Incrementing it would scrape an unrelated category, so those pages rely on
+        # the rel="next" and numbered-link strategies instead.
         return None
     
     def _try_rel_next_link(self, url: str) -> Optional[str]:

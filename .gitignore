@@ -21,7 +21,8 @@ data/products.csv
 data/products.json
 data/products_raw.csv
 data/products_clean.csv
-data/tehzee_libas_products.csv
+data/tehzeeb_libas_products.csv
+data/custom_site_products.csv
 data/uploaded_audit_products.csv
 data/progress.json
 data/scrape_report.txt
